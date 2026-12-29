@@ -23,6 +23,7 @@ from .game_ignore_case_pgn import GameIgnoreCasePGN
 
 from .constants import (
     IGNORE_CASE_FORMAT,
+    TAG_PAIR,
     UNTERMINATED,
     IFG_END_TAG,
     IFG_PIECE_MOVE,
@@ -52,6 +53,9 @@ from .constants import (
 )
 
 ignore_case_format = re.compile(IGNORE_CASE_FORMAT)
+_tag_pair = re.compile(TAG_PAIR)
+# Until the opening quote of a tag value, neither bracket can recur.
+_possible_tag = re.compile(r'\[[^\[\]"]*(?:"|\Z)')
 
 
 class PGNError(Exception):
@@ -186,7 +190,25 @@ class PGN:
         finally:
             source.close()
 
-    def read_games(self, source, size=10000000):
+    def _embedded_matches(self, text, final):
+        """Skip to a tag pair between games, but use PGN rules within one."""
+        # Until the line is complete a ';' comment or '%' escape may
+        # hide what looks like a game termination marker.
+        end = len(text) if final else text.rfind("\n") + 1
+        pos = 0
+        while True:
+            tag = _tag_pair.search(text, pos, end)
+            if not tag:
+                return
+            for match in self._rules.finditer(text, tag.start(), end):
+                yield match
+                if match.lastindex == IFG_GAME_TERMINATION:
+                    pos = match.end()
+                    break
+            else:
+                return
+
+    def read_games(self, source, size=10000000, *, embedded=False):
         """Extract games from file-like source or string.
 
         Yield Game, or subclass, instance when match is game termination token.
@@ -194,6 +216,11 @@ class PGN:
 
         source - file-like object from which to read pgn text
         size - number of characters to read in each read() call
+        embedded - skip surrounding text until the first tag pair of each
+            game, even after a semicolon or a percent sign on the same line.
+            Games without tags are skipped in this mode.  For example,
+            read_games('<p>&nbsp;[Event "A"] e4 *</p>', embedded=True)
+            yields one game starting at the Event tag.
 
         """
         despatch_table = self.despatch_table
@@ -202,6 +229,7 @@ class PGN:
         residue = ""
         pgntext_length = 0
         for pgntext in self._read_pgn(source, size):
+            final = not pgntext or isinstance(source, str)
             pgntext_offset = pgntext_length - len(residue)
             pgntext_length += len(pgntext)
 
@@ -213,7 +241,11 @@ class PGN:
             residue_start_on_error_at_pgntext_end = None
 
             game = game_class()
-            for match in self._rules.finditer(pgntext):
+            if embedded:
+                matches = self._embedded_matches(pgntext, final)
+            else:
+                matches = self._rules.finditer(pgntext)
+            for match in matches:
                 if game.state is not None:
                     if match.lastindex == IFG_END_TAG:
                         # A PGN Tag in an error sequence starts a new game
@@ -275,12 +307,19 @@ class PGN:
                 residue = pgntext
             else:
                 residue = pgntext[residue_start_on_error_at_pgntext_end:]
+            if embedded and not game.pgn_text:
+                # Do not keep re-scanning a page of unrelated text.  Keep
+                # any possible start of a tag split across reads.
+                candidate = _possible_tag.search(residue)
+                residue = residue[candidate.start() :] if candidate else ""
 
         # The final game in the input has an error, or has no error but no game
         # termination marker either.
         if game.pgn_text:
             game.set_game_error()
-            game.game_offset = pgntext_offset + len(residue)
+            game.game_offset = (
+                pgntext_length if embedded else pgntext_offset + len(residue)
+            )
             yield game
 
 
