@@ -191,6 +191,71 @@ class WhitespaceReservedPGN(_WhitespaceCommentPGN, _PGNtests):
     """Do tests with whitespace."""
 
 
+class EmbeddedPGN(unittest.TestCase):
+    """Find tagged games in other text, including web page source."""
+
+    def test_001_between_games(self):
+        first = '<p>&nbsp;[Event "A"] 1. e4 *'
+        second = '\n% width: 50%; [Event "B"] 1. d4 1-0'
+        text = first + second + "</p>\n"
+        pgn = parser.PGN()
+        for size in range(1, len(text) + 2):
+            with self.subTest(size=size):
+                games = list(
+                    pgn.read_games(io.StringIO(text), size, embedded=True)
+                )
+                self.assertEqual(len(games), 2)
+                self.assertIsNone(games[0].state)
+                self.assertIsNone(games[1].state)
+                self.assertEqual(games[0].pgn_text, ['[Event"A"]', "e4", "*"])
+                self.assertEqual(
+                    games[1].pgn_text, ['[Event"B"]', "d4", "1-0"]
+                )
+                self.assertEqual(games[0].game_offset, len(first))
+                self.assertEqual(games[1].game_offset, len(first + second))
+
+    def test_002_inside_game(self):
+        score = (
+            '[Event "A;%"] e4 ; [Event "comment"] 1-0\n'
+            '% [Event "escape"] 0-1\n'
+            "e5 *"
+        )
+        pgn = parser.PGN()
+        (expected,) = pgn.read_games(score)
+        text = "<div>; " + score
+        for source in (text, io.StringIO(text)):
+            (game,) = pgn.read_games(source, size=1, embedded=True)
+            self.assertIsNone(game.state)
+            self.assertEqual(game.pgn_text, expected.pgn_text)
+            self.assertEqual(game.game_offset, len(text))
+
+    def test_003_opt_in(self):
+        pgn = parser.PGN()
+        text = '% [Event "Example"] e4 *\n'
+        self.assertEqual(list(pgn.read_games(text)), [])
+        (game,) = pgn.read_games(text, embedded=True)
+        self.assertEqual(game.pgn_text, ['[Event"Example"]', "e4", "*"])
+        self.assertEqual(list(pgn.read_games("e4 *", embedded=True)), [])
+        (game,) = pgn.read_games("e4 *")
+        self.assertEqual(game.pgn_text, ["e4", "*"])
+
+    def test_004_unfinished_last_game(self):
+        text = '<p>;[Event "A"] e4 * ;[Event "B"] d4'
+        for source in (text, io.StringIO(text)):
+            first, last = parser.PGN().read_games(
+                source, size=3, embedded=True
+            )
+            self.assertIsNone(first.state)
+            self.assertIsNotNone(last.state)
+            self.assertEqual(last.game_offset, len(text))
+
+    def test_005_split_tag(self):
+        text = ("<p>[text];</p>" * 10) + '[\nEvent\n"A[B]"\n] e4 *'
+        (game,) = parser.PGN().read_games(io.StringIO(text), 1, embedded=True)
+        self.assertEqual(game.pgn_text, ['[Event"A[B]"]', "e4", "*"])
+        self.assertEqual(game.game_offset, len(text))
+
+
 if __name__ == "__main__":
     runner = unittest.TextTestRunner
     loader = unittest.defaultTestLoader.loadTestsFromTestCase
@@ -200,3 +265,4 @@ if __name__ == "__main__":
     runner().run(loader(WhitespaceCommentPGN))
     runner().run(loader(NoWhitespaceReservedPGN))
     runner().run(loader(WhitespaceReservedPGN))
+    runner().run(loader(EmbeddedPGN))
